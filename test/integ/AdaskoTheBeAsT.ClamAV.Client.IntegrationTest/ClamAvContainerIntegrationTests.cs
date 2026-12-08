@@ -87,14 +87,17 @@ public sealed class ClamAvContainerIntegrationTests(ClamAvContainerFixture fixtu
         var cleanName = $"clean-{Guid.NewGuid():N}.txt";
         var markerName = $"marker-{Guid.NewGuid():N}.bin";
         var archiveName = $"archive-{Guid.NewGuid():N}.zip";
+        var outsideName = $"outside-{Guid.NewGuid():N}.txt";
 
-        await File.WriteAllTextAsync(Path.Combine(fixture.HostStagingDirectory, cleanName), "safe mounted file", ct);
-        await File.WriteAllBytesAsync(
-            Path.Combine(fixture.HostStagingDirectory, markerName),
-            ClamAvContainerFixture.MarkerOnePayload,
-            ct);
-
+        var cleanPath = Path.Combine(fixture.HostStagingDirectory, cleanName);
+        var markerPath = Path.Combine(fixture.HostStagingDirectory, markerName);
         var archivePath = Path.Combine(fixture.HostStagingDirectory, archiveName);
+        var outsidePath = Path.Combine(fixture.HostRootDirectory, outsideName);
+
+        await File.WriteAllTextAsync(cleanPath, "safe mounted file", ct);
+        await File.WriteAllBytesAsync(markerPath, ClamAvContainerFixture.MarkerOnePayload, ct);
+        await File.WriteAllTextAsync(outsidePath, "outside staging root", ct);
+
         await using (var archiveStream = File.Create(archivePath))
         await using (var zip = new ZipArchive(archiveStream, ZipArchiveMode.Create))
         {
@@ -111,6 +114,10 @@ public sealed class ClamAvContainerIntegrationTests(ClamAvContainerFixture fixtu
             }
         }
 
+        ClamAvContainerFixture.EnsureUnixFilePermissions(cleanPath);
+        ClamAvContainerFixture.EnsureUnixFilePermissions(markerPath);
+        ClamAvContainerFixture.EnsureUnixFilePermissions(archivePath);
+
         using var scanClient = fixture.CreateClient(enableLocalMount: true, useContScan: false);
         var cleanResult = await scanClient.ScanLocalFileAsync(cleanName, expectedLength: 17, ct);
         cleanResult.Verdict.Should().Be(ClamAvScanVerdict.Clean);
@@ -123,7 +130,7 @@ public sealed class ClamAvContainerIntegrationTests(ClamAvContainerFixture fixtu
         infectedResult.Verdict.Should().Be(ClamAvScanVerdict.Infected);
         infectedResult.PrimarySignatureName.Should().Contain(ClamAvContainerFixture.CustomMarkerOneSignature);
 
-        var traversalResult = await scanClient.ScanLocalFileAsync("../db/custom.hdb", cancellationToken: ct);
+        var traversalResult = await scanClient.ScanLocalFileAsync($"../{outsideName}", cancellationToken: ct);
         traversalResult.Verdict.Should().Be(ClamAvScanVerdict.Failed);
         traversalResult.FailureCode.Should().Be(ClamAvFailureCode.InvalidPath);
 
@@ -150,12 +157,10 @@ public sealed class ClamAvContainerIntegrationTests(ClamAvContainerFixture fixtu
         var beforeReload = await client.ScanBytesAsync(reloadPayload, ct);
         beforeReload.Verdict.Should().Be(ClamAvScanVerdict.Clean);
 
-        // Simulate an external updater atomically placing a new signature file on the shared /var/lib/clamav volume.
-        var tempPath = Path.Combine(fixture.HostDatabaseDirectory, $"reloaded-{Guid.NewGuid():N}.tmp");
-        var finalPath = Path.Combine(fixture.HostDatabaseDirectory, $"reloaded-{Guid.NewGuid():N}.hdb");
+        // Simulate an external updater atomically placing a new signature file inside /var/lib/clamav.
+        var signatureFileName = $"reloaded-{Guid.NewGuid():N}.hdb";
         var hdbLine = ClamAvContainerFixture.BuildHdbEntry(reloadPayload, signatureName) + "\n";
-        await File.WriteAllTextAsync(tempPath, hdbLine, Encoding.ASCII, ct);
-        File.Move(tempPath, finalPath, overwrite: true);
+        await fixture.StageSignatureDatabaseFileAsync(signatureFileName, hdbLine, ct);
 
         await client.ReloadAsync(ct);
 

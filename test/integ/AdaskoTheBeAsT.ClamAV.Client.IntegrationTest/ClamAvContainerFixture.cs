@@ -19,11 +19,28 @@ public sealed class ClamAvContainerFixture : IAsyncLifetime
 {
     public const string EnableEnvVar = "CLAMAV_RUN_CONTAINER_TESTS";
     public const string DaemonStagingDirectory = "/mnt/staging";
+    public const string DaemonDatabaseDirectory = "/var/lib/clamav";
     public const string CustomMarkerOneSignature = "Test.Custom.MarkerOne";
     public const string CustomMarkerTwoSignature = "Test.Custom.MarkerTwo";
     public const string EicarSignature = "Test.Eicar.Standard";
 
     private const int ClamAvPort = 3310;
+    private const string SeedDatabasePath = "/etc/clamav/seed-custom.hdb";
+
+    private const UnixFileMode UnixDirectoryReadMode =
+        UnixFileMode.UserRead
+        | UnixFileMode.UserWrite
+        | UnixFileMode.UserExecute
+        | UnixFileMode.GroupRead
+        | UnixFileMode.GroupExecute
+        | UnixFileMode.OtherRead
+        | UnixFileMode.OtherExecute;
+
+    private const UnixFileMode UnixFileReadMode =
+        UnixFileMode.UserRead
+        | UnixFileMode.UserWrite
+        | UnixFileMode.GroupRead
+        | UnixFileMode.OtherRead;
 
     private IContainer? _container;
 
@@ -50,7 +67,25 @@ public sealed class ClamAvContainerFixture : IAsyncLifetime
 
     public string HostStagingDirectory { get; private set; } = string.Empty;
 
-    public string HostDatabaseDirectory { get; private set; } = string.Empty;
+    public static void EnsureUnixDirectoryPermissions(string directoryPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        File.SetUnixFileMode(directoryPath, UnixDirectoryReadMode);
+    }
+
+    public static void EnsureUnixFilePermissions(string filePath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        File.SetUnixFileMode(filePath, UnixFileReadMode);
+    }
 
     [SuppressMessage(
         "Security",
@@ -112,13 +147,12 @@ public sealed class ClamAvContainerFixture : IAsyncLifetime
 
         HostRootDirectory = Path.Combine(Path.GetTempPath(), "clamav-integ-" + Guid.NewGuid().ToString("N"));
         HostStagingDirectory = Path.Combine(HostRootDirectory, "staging");
-        HostDatabaseDirectory = Path.Combine(HostRootDirectory, "db");
         Directory.CreateDirectory(HostStagingDirectory);
-        Directory.CreateDirectory(HostDatabaseDirectory);
+        EnsureUnixDirectoryPermissions(HostRootDirectory);
+        EnsureUnixDirectoryPermissions(HostStagingDirectory);
 
         var ct = TestContext.Current.CancellationToken;
-        var hdbContent = BuildCustomHdbDatabase();
-        await File.WriteAllTextAsync(Path.Combine(HostDatabaseDirectory, "custom.hdb"), hdbContent, Encoding.ASCII, ct);
+        var hdbBytes = Encoding.ASCII.GetBytes(BuildCustomHdbDatabase());
 
         var image = Environment.GetEnvironmentVariable("CLAMAV_TEST_IMAGE");
         if (string.IsNullOrWhiteSpace(image))
@@ -126,13 +160,22 @@ public sealed class ClamAvContainerFixture : IAsyncLifetime
             image = "clamav/clamav:1.4";
         }
 
-        // Passing "--foreground" invokes clamd directly via /init without running freshclam downloads,
-        // loading our deterministic custom.hdb in ~1-2 seconds completely offline.
+        // Mount an empty tmpfs at /var/lib/clamav to shadow the image's default CVD databases without touching
+        // the host filesystem (so /init's "chown -R clamav:clamav /var/lib/clamav" cannot mutate host runner
+        // permissions on Linux CI), then copy our deterministic custom.hdb into the tmpfs and exec clamd.
         _container = new ContainerBuilder(image)
-            .WithCommand("--foreground")
+            .WithCommand(
+                "/bin/sh",
+                "-eu",
+                "-c",
+                $"cp '{SeedDatabasePath}' '{DaemonDatabaseDirectory}/custom.hdb' && chown clamav:clamav '{DaemonDatabaseDirectory}/custom.hdb' && exec clamd --foreground")
             .WithEnvironment("CLAMD_CONF_StreamMaxLength", "1M")
             .WithPortBinding(ClamAvPort, assignRandomHostPort: true)
-            .WithBindMount(HostDatabaseDirectory, "/var/lib/clamav", AccessMode.ReadWrite)
+            .WithTmpfsMount(DaemonDatabaseDirectory)
+            .WithResourceMapping(
+                hdbBytes,
+                FilePath.Of(SeedDatabasePath),
+                fileMode: Unix.FileMode644)
             .WithBindMount(HostStagingDirectory, DaemonStagingDirectory, AccessMode.ReadOnly)
             .WithWaitStrategy(Wait.ForUnixContainer().UntilInternalTcpPortIsAvailable(ClamAvPort))
             .Build();
@@ -144,6 +187,48 @@ public sealed class ClamAvContainerFixture : IAsyncLifetime
 
         await WaitForClamdPingAsync();
         IsEnabled = true;
+    }
+
+    public async Task StageSignatureDatabaseFileAsync(
+        string fileName,
+        string hdbContent,
+        CancellationToken cancellationToken = default)
+    {
+        if (_container is null)
+        {
+            throw new InvalidOperationException("ClamAV container has not been initialized.");
+        }
+
+        // CopyAsync writes into the container rootfs outside the /var/lib/clamav tmpfs mount;
+        // promote the file into the tmpfs via ExecAsync so it is visible to clamd and renamed atomically.
+        var stagedPath = $"/tmp/{fileName}.tmp";
+        var tempPath = $"{DaemonDatabaseDirectory}/{fileName}.tmp";
+        var finalPath = $"{DaemonDatabaseDirectory}/{fileName}";
+        var bytes = Encoding.ASCII.GetBytes(hdbContent);
+
+        await _container.CopyAsync(bytes, stagedPath, fileMode: Unix.FileMode644, ct: cancellationToken);
+
+        string[] promoteCommand =
+        [
+            "/bin/sh",
+            "-eu",
+            "-c",
+            "cp \"$1\" \"$2\" && chown clamav:clamav \"$2\" && mv -f \"$2\" \"$3\" && rm -f \"$1\"",
+            "--",
+            stagedPath,
+            tempPath,
+            finalPath,
+        ];
+
+        var execResult = await _container.ExecAsync(promoteCommand, cancellationToken);
+
+        if (execResult.ExitCode != 0)
+        {
+            var message = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Failed to stage signature file '{finalPath}' inside ClamAV container (exit {execResult.ExitCode}): {execResult.Stderr}");
+            throw new InvalidOperationException(message);
+        }
     }
 
     public async ValueTask DisposeAsync()
