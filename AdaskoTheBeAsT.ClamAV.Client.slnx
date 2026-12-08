@@ -1,0 +1,39 @@
+<Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Folder Name="/.github/">
+    <File Path=".github/CODEOWNERS" />
+  </Folder>
+  <Folder Name="/.github/workflows/">
+    <File Path=".github/workflows/ci.yml" />
+    <File Path=".github/workflows/integration-tests.yml" />
+  </Folder>
+  <Folder Name="/.props/">
+    <File Path=".editorconfig" />
+    <File Path=".gitignore" />
+    <File Path="AGENTS.md" />
+    <File Path="coverage.settings.xml" />
+    <File Path="DeterministicBuild.targets" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path="format.ps1" />
+    <File Path="global.json" />
+    <File Path="LICENSE" />
+    <File Path="README.md" />
+    <File Path="SecurityCodeScan.config.yml" />
+    <File Path="SonarQube.Analysis.xml" />
+    <File Path="stylecop.json" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/AdaskoTheBeAsT.ClamAV.Client/AdaskoTheBeAsT.ClamAV.Client.csproj" />
+  </Folder>
+  <Folder Name="/test/" />
+  <Folder Name="/test/unit/">
+    <Project Path="test/unit/AdaskoTheBeAsT.ClamAV.Client.Test/AdaskoTheBeAsT.ClamAV.Client.Test.csproj" />
+  </Folder>
+  <Folder Name="/test/integ/">
+    <Project Path="test/integ/AdaskoTheBeAsT.ClamAV.Client.IntegrationTest/AdaskoTheBeAsT.ClamAV.Client.IntegrationTest.csproj" />
+  </Folder>
+</Solution>
